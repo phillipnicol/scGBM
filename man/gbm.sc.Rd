@@ -78,7 +78,8 @@ is set to be equal to the number of batches (by default there are no batches so 
 \item \code{J} - The number of cells.
 \item \code{W} - The estimated mean (and by properties of the Poisson distribution, also the variance)
 for each entry of the count matrix.
-\item \code{obj} - The value of the objective function for each iteration.
+\item \code{obj} - Poisson log-likelihood (up to a constant) at each accepted iteration.
+\item \code{penalized.obj} - Log-likelihood minus the singular-value penalty at each accepted iteration.
 }
 }
 \description{

@@ -17,3 +17,6 @@ Analysis/data/*/*
 
 #renv
 renv/library
+
+!analysis/limitations/plots/single_marker_optimizer.png
+!analysis/cluster_accuracy/plots/zhengmix_full_optimizer.png

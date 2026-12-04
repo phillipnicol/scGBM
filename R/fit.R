@@ -43,7 +43,8 @@
 #' \item \code{J} - The number of cells.
 #' \item \code{W} - The estimated mean (and by properties of the Poisson distribution, also the variance)
 #' for each entry of the count matrix.
-#' \item \code{obj} - The value of the objective function for each iteration.
+#' \item \code{obj} - Poisson log-likelihood (up to a constant) at each accepted iteration.
+#' \item \code{penalized.obj} - Log-likelihood minus the singular-value penalty at each accepted iteration.
 #' }
 #'
 #' @details scGBM fits the following model to the \eqn{I \times J} count matrix \eqn{Y}:
@@ -71,10 +72,11 @@ gbm.sc <- function(Y,
 
   #Check validity of input
   gbm.sc.check.valid.input(as.list(environment()))
+  if (length(sigma) != 1L || is.na(sigma) || sigma <= 0) stop("sigma must be positive")
 
   if(!is.null(subset)) {
     out <- gbm.proj.parallel(Y,M,subsample=subset,ncores=ncores,tol=tol,
-                             max.iter=max.iter,
+                             max.iter=max.iter, sigma=sigma,
                              order.by.deviance=order.by.deviance)
     ##Message for users of new version about scores
     message("For users of newer versions (1.0.1+): the `scores` matrix now contains factor scores.")
@@ -83,7 +85,7 @@ gbm.sc <- function(Y,
 
 
   I <- nrow(Y); J <- ncol(Y)
-  LL <- rep(0,max.iter)
+  objective <- numeric()
   loglik <- c()
   if(time.by.iter) {
     time <- c()
@@ -91,7 +93,7 @@ gbm.sc <- function(Y,
   }
 
   if(!is.null(oos.Y)) {
-    ll.oos <- rep(-Inf, max.iter)
+    ll.oos <- numeric()
   }
 
   lr <- 1 #Default learning rate is set to 1
@@ -99,12 +101,10 @@ gbm.sc <- function(Y,
   if(!is.factor(batch)) {
     stop("Batch must be encoded as factor.")
   }
-  batch.factor <- batch
   batch <- as.integer(batch)
   nbatch <- max(batch)
 
   #Precompute relevant quantities
-  max.Y <- max(Y)
   nz <- which(Y != 0)
   log.csY <- log(colSums(Y))
 
@@ -114,7 +114,7 @@ gbm.sc <- function(Y,
   W <- matrix(0, nrow=I, ncol=J)
   log.rsy <- matrix(0,nrow=nbatch,ncol=I)
   for(j in 1:nbatch) {
-    log.rsy[j,] <- log(rowSums(Y[,batch==j]))
+    log.rsy[j,] <- log(rowSums(Y[,batch==j,drop=FALSE]))
   }
   alphas <- vapply(1:nbatch, FUN.VALUE=numeric(I), function(j) {
     log.rsy[j,]-log(sum(exp(betas[batch==j])))
@@ -123,7 +123,6 @@ gbm.sc <- function(Y,
   alphas <- alphas - mean(alphas) #Ensure alphas sum to 0
   W <- exp(sweep(alphas[,batch], 2, betas, "+"))
 
-  prior.mean <- sigma
   if(factor.init == "pearson") {
     #Starting estimate of X
     #Z <- (Y-W)/sqrt(W)
@@ -140,102 +139,90 @@ gbm.sc <- function(Y,
     LRA$d <- rep(1, M)
     LRA$v <- matrix(rnorm(J*M, sd=10^{-5}), nrow=J, ncol=M)
     LRA$u <- matrix(rnorm(I*M, sd=10^{-5}), nrow=I, ncol=M)
-    X <- LRA$u %*% t(LRA$v)
+    # Recover the singular values of the tiny random starting matrix.
+    qu <- qr(LRA$u)
+    qv <- qr(LRA$v)
+    core <- svd(qr.R(qu) %*% t(qr.R(qv)))
+    LRA <- list(u=qr.Q(qu) %*% core$u, v=qr.Q(qv) %*% core$v, d=core$d)
+    X <- LRA$u %*% (LRA$d * t(LRA$v))
   }
 
-  #For acceleration, save previous X
-  Xt <- matrix(0,nrow=I,ncol=J)
-
-  for(i in 1:max.iter) {
-
-    if(max.iter == 0) {
-      pgd <- list()
-      pgd$LRA <- LRA
-      break
-    }
-
-    #Reweight
-    #print(i)
-    alphas <- vapply(1:nbatch, FUN.VALUE=numeric(I), function(j) {
-      #sweep(X[,batch==j],2,betas[batch==j],"+")
-      log.rsy[j,]-log(rowSums(exp(sweep(X[,batch==j],2,betas[batch==j],"+"))))
+  previous.X <- X
+  # Keep the weights consistent with the initialization even for max.iter = 0.
+  W <- exp(sweep(alphas[,batch,drop=FALSE] + X, 2, betas, "+"))
+  for (i in seq_len(max.iter)) {
+    alphas <- vapply(seq_len(nbatch), FUN.VALUE=numeric(I), function(j) {
+      cells <- batch == j
+      log.rsy[j,] - log(rowSums(exp(sweep(X[,cells,drop=FALSE], 2, betas[cells], "+"))))
     })
-    betas <- betas + mean(alphas)
-    alphas <- alphas - mean(alphas)
-    if(infer.beta) {
-      betas <- log.csY-log(colSums(exp(alphas[,batch]+X)))
+    shift <- mean(alphas)
+    betas <- betas + shift
+    alphas <- alphas - shift
+    if (infer.beta) {
+      betas <- log.csY - log(colSums(exp(alphas[,batch,drop=FALSE] + X)))
     }
-    W <- exp(sweep(alphas[,batch]+X, 2, betas, "+"))
+    offset <- sweep(alphas[,batch,drop=FALSE], 2, betas, "+")
+    W <- exp(offset + X)
+    base.ll <- sum(Y[nz] * (offset[nz] + X[nz])) - sum(W)
+    base.obj <- base.ll - sum(LRA$d) / sigma
+    if (!is.finite(base.obj)) stop("Non-finite objective before the SVD update")
 
-    ## Timing
-    if(time.by.iter) {
-      time <- c(time,difftime(Sys.time(),start.time,units="sec"))
+    momentum <- (i - 1) / (i + 2)
+    stalled <- FALSE
+    repeat {
+      step <- lr / max(W)
+      candidate <- pgd_irlba(X, previous.X, momentum, step, W, Y, M, sigma)
+      next.W <- exp(offset + candidate$X)
+      ll <- sum(Y[nz] * (offset[nz] + candidate$X[nz])) - sum(next.W)
+      next.obj <- ll - sum(candidate$LRA$d) / sigma
+      if (is.finite(next.obj) && next.obj >= base.obj) break
+
+      # Retry at the accepted point before backtracking the step length.
+      if (momentum > 0) {
+        momentum <- 0
+      } else {
+        lr <- lr / 2
+        if (lr < .Machine$double.eps) {
+          # The intercept update was accepted, but no latent update improved it.
+          stalled <- TRUE
+          candidate <- list(X=X, LRA=LRA)
+          next.W <- W
+          next.obj <- base.obj
+          ll <- base.ll
+          warning("SVD line search stalled; retaining the current factors")
+          break
+        }
+      }
+    }
+    previous.X <- X
+    X <- candidate$X
+    LRA <- candidate$LRA
+    W <- next.W
+    loglik[i] <- ll
+    objective[i] <- next.obj
+    cat("Iteration: ", i, ". Penalized objective=", next.obj, "\n")
+    if (time.by.iter) {
+      time <- c(time, as.numeric(difftime(Sys.time(), start.time, units="secs")))
       start.time <- Sys.time()
     }
-
-    ## Compute log likelihood (no normalizing constant)
-    LL[i] <- sum(Y[nz]*log(W[nz]))-sum(W)
-
-    ## Out of sample likelihood
-    if(!is.null(oos.Y)) {
-      ll.oos[i] <- sum(oos.Y*log(W)) - sum(W)
-      print(ll.oos[i])
-    }
-
-    if(is.na(LL[i]) | is.infinite(LL[i])) {
-      X <- Xt
-      lr <- lr/2
-      i <- i - 1
-      next
-    }
-    if(i >= 3) {
-      tau <- abs((LL[i]-LL[i-2])/LL[i])
-      if(tau < tol & lr <= 1.06 & i >= min.iter) {
-        break
-      }
-
-      if(LL[i] < LL[i-1]) {
-        lr <- max(lr/2, 1)
-        X <- Xt
-        next
-      } else {
-        lr <- lr*(1.05)
-        #lr <- lr
-      }
-    }
-
-    loglik <- c(loglik,LL[i])
-    cat("Iteration: ", i, ". Objective=", LL[i], "\n")
-
-
-    #print(i)
-    ### Projected gradient descent step
-    #print(lr)
-    #lr <- 1
-    pgd <- pgd_irlba(X, Xt, i, lr, W, Y, M, prior.mean)
-    X <- pgd$X
-    Xt <- pgd$Xt
-
-    if(i == max.iter) {
-      warning("Maximum number of iterations reached (increase max.iter).
-              Possible non-convergence.")
-    }
+    if (!is.null(oos.Y)) ll.oos[i] <- sum(oos.Y * (offset + X)) - sum(W)
+    if (stalled) break
+    if (i >= max(2, min.iter) &&
+        abs(next.obj - objective[i-1]) <= tol * max(1, abs(objective[i-1]))) break
+    lr <- lr * 1.05
+    if (i == max.iter) warning("Maximum number of iterations reached; possible non-convergence")
   }
 
-  out <- list()
-  if(return.W) {
-    out$W <- t(t(exp(alphas[,batch]+X))*exp(betas))
-  }
-  LRA <- pgd$LRA
+  out <- list(W=W)
   out$V <- LRA$v; rownames(out$V) <- colnames(Y); colnames(out$V) <- 1:M
   out$D <- LRA$d; names(out$D) <- 1:M
   out$U <- LRA$u; rownames(out$U) <- rownames(Y); colnames(out$U) <- 1:M
-  out$loadings <- out$U
   out$alpha <- alphas; rownames(out$alpha) <- rownames(Y)
   out$beta <- betas; names(out$beta) <- colnames(Y)
   out$M <- M
   out$I <- nrow(out$W); out$J <- ncol(out$W)
   out$obj <- loglik
+  out$penalized.obj <- objective
   if(time.by.iter) {
     out$time <- cumsum(time)
   }
@@ -245,6 +232,7 @@ gbm.sc <- function(Y,
   }
 
   out <- process.results(out,Y, order.by.deviance)
+  if (!return.W) out$W <- NULL
 
   ##Message for users of new version about scores
   message("For users of newer versions (1.0.1+): the `scores` matrix now contains factor scores, the `V` matrix is UNSCALED scores.")
@@ -253,7 +241,7 @@ gbm.sc <- function(Y,
 
 gbm.proj.parallel <- function(Y,M,subsample=2000,min.counts=5,
                               ncores,tol=10^{-4},max.iter=max.iter,
-                              order.by.deviance=TRUE) {
+                              order.by.deviance=TRUE, sigma=10) {
 
   J <- ncol(Y); I <- nrow(Y)
   alphas.full <- log(Matrix::rowSums(Y))
@@ -266,7 +254,7 @@ gbm.proj.parallel <- function(Y,M,subsample=2000,min.counts=5,
   Y.sub <- as.matrix(Y.sub)
   ixs <- which(rowSums(Y.sub) > 5)
   Y.sub <- Y.sub[ixs,]
-  out <- gbm.sc(Y.sub,M=M,tol=tol,max.iter=max.iter,
+  out <- gbm.sc(Y.sub,M=M,tol=tol,max.iter=max.iter,sigma=sigma,
                 order.by.deviance = order.by.deviance)
 
   U <- out$U
@@ -322,7 +310,7 @@ gbm.proj.parallel <- function(Y,M,subsample=2000,min.counts=5,
   U[ixs,] <- out$U
   out$U <- U
   out$V <- NULL #In projection method, don't return V.
-  out$loadings <- loadings
+  out$loadings <- out$U
 
   return(out)
 }
@@ -352,50 +340,42 @@ process.results <- function(gbm,Y,
     }
   }
 
-  # Additive identifiability in U, V
+  # Absorb factor means in the intercepts while preserving the fitted means.
   u.mean <- colMeans(gbm$U)
-  gbm$beta <- gbm$beta + colSums(diag(gbm$D*u.mean)%*%t(gbm$V))
-  gbm$U <- scale(gbm$U, center=TRUE,scale=FALSE)
+  gbm$beta <- as.vector(gbm$beta + gbm$V %*% (gbm$D * u.mean))
+  names(gbm$beta) <- colnames(Y)
+  gbm$U <- sweep(gbm$U, 2, u.mean)
   v.mean <- colMeans(gbm$V)
-  gbm$alpha[,1] <- gbm$alpha[,1] + colSums(diag(gbm$D*u.mean)%*%t(gbm$U))
-  gbm$V <- scale(gbm$V, center=TRUE,scale=FALSE)
-  gbm$beta <- gbm$beta + mean(gbm$alpha[,1])
-  gbm$alpha[,1] <- gbm$alpha[,1] - mean(gbm$alpha[,1])
+  gbm$alpha <- sweep(gbm$alpha, 1, as.vector(gbm$U %*% (gbm$D * v.mean)), "+")
+  gbm$V <- sweep(gbm$V, 2, v.mean)
+  shift <- mean(gbm$alpha)
+  gbm$beta <- gbm$beta + shift
+  gbm$alpha <- gbm$alpha - shift
 
-  if(order.by.deviance) {
-    dev.full <- sum(Y*log(gbm$W) - gbm$W)
-    dev.diff <- rep(0,M)
-    #print(gbm$D) This prints the singular values
-    for(m in 1:M) {
-      Etam <- matrix(gbm$alpha[,1], nrow=gbm$I, ncol=gbm$J)+
-        matrix(gbm$beta,nrow=gbm$I,ncol=gbm$J) +
-        gbm$U[,-m] %*% diag(gbm$D[-m]) %*% t(gbm$V[,-m])
-      dev.diff[m] <- dev.full - sum(Y*Etam - exp(Etam))
-    }
-    my.order <- order(dev.diff,decreasing=TRUE)
-    gbm$U <- gbm$U[,my.order]
-    gbm$V <- gbm$V[,my.order]
-    gbm$D <- gbm$D[my.order]
+  if (order.by.deviance) {
+    # Likelihood loss from deleting one factor, with other parameters fixed.
+    loss <- vapply(seq_len(M), function(m) {
+      contribution <- outer(gbm$U[,m], gbm$D[m] * gbm$V[,m])
+      sum(Y * contribution + gbm$W * expm1(-contribution))
+    }, numeric(1))
+    index <- order(loss, decreasing=TRUE)
+    gbm$dev.diff <- loss[index]
+    gbm$U <- gbm$U[,index,drop=FALSE]
+    gbm$V <- gbm$V[,index,drop=FALSE]
+    gbm$D <- gbm$D[index]
   }
-
-  gbm$dev.diff <- dev.diff[my.order]
-  gbm$scores <- t(gbm$D*t(gbm$V))
+  gbm$loadings <- gbm$U
+  gbm$scores <- sweep(gbm$V, 2, gbm$D, "*")
   return(gbm)
 }
 
-pgd_irlba <- function(X,Xt,i,lr,W,Y,M,prior.mean) {
-  out <- list()
-
-  ## Gradient Step
-  V <- X+((i-1)/(i+2))*(X-Xt)
-  out$Xt <- X
-  w.max <- max(W)
-
-  LRA <- irlba::irlba(V+(lr/w.max)*(Y-W),nv=M)
-  LRA$d <- ifelse(LRA$d > 1/prior.mean, LRA$d - 1/prior.mean, 0)
-
-  out$X <- LRA$u %*% (LRA$d*t(LRA$v))
-  out$LRA <- LRA
-
-  return(out)
+pgd_irlba <- function(X, previous.X, momentum, step, W, Y, M, sigma) {
+  # Gradient of the local weighted quadratic at the extrapolated point.
+  input <- X + step * (Y - W)
+  if (momentum > 0) {
+    input <- input + momentum * (1 - step * W) * (X - previous.X)
+  }
+  LRA <- irlba::irlba(input, nv=M)
+  LRA$d <- pmax(LRA$d - step / sigma, 0)
+  list(X=LRA$u %*% (LRA$d * t(LRA$v)), LRA=LRA)
 }
